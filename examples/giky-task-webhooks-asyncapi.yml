@@ -1,0 +1,176 @@
+asyncapi: 3.1.0
+info:
+  title: Giky task webhook receiver
+  version: 1.0.0
+  description: >-
+    Example of a customer-owned HTTP endpoint receiving task notifications from an
+    asynchronous media API. The receiver's HTTPS host and route are illustrative.
+    Request verification uses the raw bytes before parsing. The receiver can
+    deduplicate delivery IDs and separately correlate notifications with its task.
+  externalDocs:
+    description: Giky API webhook payload, verification and retry behavior
+    url: https://gikyapi.com/docs/webhooks/
+defaultContentType: application/json
+servers:
+  customerReceiver:
+    host: receiver.example.com
+    protocol: https
+    description: Example customer endpoint registered to receive Giky webhook events.
+channels:
+  taskNotifications:
+    address: /webhooks/giky-tasks
+    servers:
+      - $ref: '#/servers/customerReceiver'
+    messages:
+      taskSucceeded:
+        $ref: '#/components/messages/TaskSucceeded'
+      taskFailed:
+        $ref: '#/components/messages/TaskFailed'
+      taskNeedsReview:
+        $ref: '#/components/messages/TaskNeedsReview'
+operations:
+  receiveTaskNotifications:
+    action: receive
+    summary: Receive a signed notification about an existing task.
+    description: >-
+      Verify the HMAC over the Unix timestamp, a literal period and the exact raw
+      body. Use a constant-time digest comparison and reject stale timestamps.
+      Make processing idempotent by webhook ID and use the task ID to find the
+      business record. A needs-review notification is provisional, so retain the
+      existing task ID for reconciliation.
+    channel:
+      $ref: '#/channels/taskNotifications'
+    messages:
+      - $ref: '#/channels/taskNotifications/messages/taskSucceeded'
+      - $ref: '#/channels/taskNotifications/messages/taskFailed'
+      - $ref: '#/channels/taskNotifications/messages/taskNeedsReview'
+    bindings:
+      http:
+        method: POST
+        bindingVersion: '0.3.0'
+components:
+  messageTraits:
+    SignedTaskDelivery:
+      correlationId:
+        description: Task identifier used to find the originating job.
+        location: '$message.payload#/task_id'
+      bindings:
+        http:
+          headers:
+            type: object
+            required: [X-Webhook-Id, X-Webhook-Timestamp, X-Webhook-Signature]
+            properties:
+              X-Webhook-Id:
+                type: string
+                description: Opaque event ID, also in the JSON body. Use for deduplication.
+              X-Webhook-Timestamp:
+                type: string
+                pattern: '^[0-9]+$'
+                description: Timestamp of the delivery in Unix seconds.
+              X-Webhook-Signature:
+                type: string
+                pattern: '^[0-9a-f]{64}$'
+                description: Lowercase hex HMAC-SHA256 digest computed with the webhook secret.
+          bindingVersion: '0.3.0'
+  messages:
+    TaskSucceeded:
+      title: Task succeeded
+      traits:
+        - $ref: '#/components/messageTraits/SignedTaskDelivery'
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/TaskEvent'
+          - type: object
+            properties:
+              type:
+                const: task.succeeded
+              status:
+                const: succeeded
+              billed_usd:
+                type: string
+                pattern: '^[0-9]+[.][0-9]{6}$'
+                description: Present only when verified settlement data is attached.
+      examples:
+        - name: Completed
+          payload:
+            id: 00000000-0000-4000-8000-000000000010
+            type: task.succeeded
+            task_id: 00000000-0000-4000-8000-000000000001
+            status: succeeded
+            outputs: [https://example.invalid/fixtures/movie.mp4]
+    TaskFailed:
+      title: Task failed
+      traits:
+        - $ref: '#/components/messageTraits/SignedTaskDelivery'
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/TaskEvent'
+          - type: object
+            properties:
+              type:
+                const: task.failed
+              status:
+                const: failed
+              outputs:
+                maxItems: 0
+      examples:
+        - name: Failed
+          payload:
+            id: 00000000-0000-4000-8000-000000000011
+            type: task.failed
+            task_id: 00000000-0000-4000-8000-000000000002
+            status: failed
+            outputs: []
+            error_code: generation_failed
+    TaskNeedsReview:
+      title: Task needs review
+      traits:
+        - $ref: '#/components/messageTraits/SignedTaskDelivery'
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/TaskEvent'
+          - type: object
+            properties:
+              type:
+                const: task.needs_review
+              status:
+                const: needs_review
+              outputs:
+                maxItems: 0
+      examples:
+        - name: UnderReview
+          payload:
+            id: 00000000-0000-4000-8000-000000000012
+            type: task.needs_review
+            task_id: 00000000-0000-4000-8000-000000000001
+            status: needs_review
+            outputs: []
+            error_code: task_processing_error
+  schemas:
+    TaskEvent:
+      type: object
+      required: [id, type, task_id, status, outputs]
+      properties:
+        id:
+          type: string
+          description: Opaque event ID used to deduplicate notifications.
+        type:
+          type: string
+        task_id:
+          type: string
+          format: uuid
+          description: UUID returned when the original task was accepted.
+        status:
+          type: string
+        outputs:
+          type: array
+          items:
+            type: string
+            format: uri
+        model:
+          type: string
+          description: Provider model ID when included.
+        error_code:
+          type: string
+        error_message:
+          type: string
